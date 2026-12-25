@@ -1,47 +1,21 @@
 #include "Game.hpp"
 #include <math.h>
 
-// Keep each row in the same order as Part in Game.hpp.
-static const int choices[] = {2, 4, 4, 5, 5, 3, 4, 3};
-static const char *names[][5] = {{"Male", "Female"},
-                                 {"Warden", "Ranger", "Ember", "Mystic"},
-                                 {"Crop", "Shaggy", "Long", "Shaved"},
-                                 {"Raven", "Copper", "Silver", "Honey", "Plum"},
-                                 {"Ice", "Jade", "Amber", "Violet", "Brown"},
-                                 {"None", "Short", "Full"},
-                                 {"None", "Crown", "Mage", "Horns"},
-                                 {"None", "Round", "Shades"}};
-
-const char *Game::optionName(int row)
-{
-    return names[row][draft_.option[row]];
-}
-
-bool Game::adjustable(int row)
-{
-    return (screen_ == SETTINGS && row >= 2 && row <= 4) || (screen_ == EDITOR && row < PARTS) ||
-           (screen_ == CREATE_WORLD && (row == 2 || row == 3));
-}
-
-void Game::choose(int step)
-{
-    error_ = "";
-    if (screen_ == SETTINGS) {
-        if (selected_ == 2) cap_ = (cap_ + 6 + step) % 6;
-        if (selected_ == 3) scaleIndex_ = (scaleIndex_ + 4 + step) % 4;
-        if (selected_ == 4) effects_ = (effects_ + 3 + step) % 3;
-        saveSettings();
-        return;
-    }
-    if (screen_ == EDITOR && selected_ < PARTS) {
-        int count = choices[selected_];
-        int &value = draft_.option[selected_];
-        value = (value + count + step) % count;
-    }
-    if (screen_ == CREATE_WORLD && selected_ == 2) current_.size = (current_.size + 3 + step) % 3;
-    if (screen_ == CREATE_WORLD && selected_ == 3)
-        current_.start((current_.difficulty + 5 + step) % 5);
-}
+// Save order never changes. The inventory uses its own display order below.
+static const int choices[] = {2, 6, 6, 10, 8, 3, 5, 4, 8, 7};
+static const char *labels[] = {"Body",  "Outfit", "Hair style", "Hair color", "Eyes",
+                               "Beard", "Hat",    "Glasses",    "Skin",       "Scarf"};
+static const char *names[][10] = {
+    {"Male", "Female"},
+    {"Warden", "Ranger", "Ember", "Mystic", "Ash", "Ivory"},
+    {"Crop", "Shaggy", "Long", "Shaved", "Windswept", "High ponytail"},
+    {"Raven", "Copper", "Silver", "Honey", "Plum", "Chestnut", "Jade", "Rose", "Ocean", "Crimson"},
+    {"Ice", "Jade", "Amber", "Violet", "Brown", "Ruby", "Frost", "Onyx"},
+    {"None", "Short", "Full"},
+    {"None", "Crown", "Mage", "Horns", "Headband"},
+    {"None", "Round", "Shades", "Monocle"},
+    {"Porcelain", "Peach", "Sand", "Bronze", "Umber", "Ebony", "Moss", "Lilac"},
+    {"Crimson", "Amber", "Azure", "Mint", "Violet", "Pearl", "Onyx"}};
 
 void Game::loadCharacter()
 {
@@ -52,16 +26,14 @@ void Game::loadCharacter()
     SDL_free(path);
     if (!data) return;
     Look look;
-    bool valid = length == PARTS;
-    for (int i = 0; i < PARTS && valid; i++) {
-        look.option[i] = data[i] - '0';
-        valid = look.option[i] >= 0 && look.option[i] < choices[i];
+    bool valid = length == 8 || length == PARTS;
+    for (int i = 0; valid && i < int(length); i++) {
+        int n = data[i] - '0';
+        valid = n >= 0 && n < choices[i];
+        if (valid) look.option[i] = n;
     }
     SDL_free(data);
-    if (valid) {
-        character_ = look;
-        customized_ = true;
-    }
+    if (valid) character_ = look;
 }
 
 bool Game::saveCharacter()
@@ -71,139 +43,144 @@ bool Game::saveCharacter()
     char data[PARTS];
     for (int i = 0; i < PARTS; i++)
         data[i] = char('0' + draft_.option[i]);
-    bool ok = SDL_SaveFile(path, data, PARTS);
+    bool saved = SDL_SaveFile(path, data, PARTS);
     SDL_free(path);
-    if (ok) {
-        character_ = draft_;
-        customized_ = true;
-    }
-    return ok;
+    if (saved) character_ = draft_;
+    return saved;
 }
 
-// Draw one layer on the same 24 by 28 grid for both the editor and the menu knight.
-static void block(Renderer &r, float x, float y, float p, int left, int top, int w, int h,
-                  unsigned c)
+// Shared geometry for drawing and mouse input.
+static constexpr int gridX = 316, gridY = -132, stepX = 25, stepY = 27;
+static constexpr int actionX = 231, actionY = 148;
+static const int order[] = {0, 8, 2, 3, 4, 1, 9, 5, 6, 7};
+
+void Game::applyChoice()
 {
-    r.rect(x + (left - 12) * p, y + (top - 14) * p, w * p, h * p, c);
+    play(selected_ == PARTS ? (column_ == 0 ? ACCEPT : BACK) : CLICK);
+    error_ = "";
+    if (selected_ == PARTS) {
+        if (column_ == 0) {
+            if (saveCharacter())
+                change(HOME);
+            else
+                error_ = "Could not save character";
+        } else if (column_ == 1) {
+            draft_ = Look{};
+        } else
+            change(HOME);
+        return;
+    }
+    int part = order[selected_];
+    // Swap the two default hairstyles only when the old default is still in use.
+    if (part == BODY && draft_.option[HAIR] == 4 + draft_.option[BODY])
+        draft_.option[HAIR] = 4 + column_;
+    draft_.option[part] = column_;
 }
 
-void Game::drawCharacter(float x, float y, float p, const Look &look)
+void Game::editorPointer(float x, float y, bool click)
 {
-    const int *a = look.option;
-    const unsigned hair[] = {0x39304c, 0xbb5432, 0xc4c9dd, 0xe9a84f, 0x8f4d99};
-    const unsigned eyes[] = {0x3aceff, 0x22b78c, 0xffb51f, 0xab77ff, 0x945035};
-    const unsigned cloth[] = {0x5971aa, 0x238c73, 0xc63d42, 0x8652cb};
-    const unsigned trim[] = {0xbadfff, 0xb0f5bc, 0xffb04c, 0xf4a4ff};
-    unsigned ink = 0x110e22, skin = 0xffc38d, shade = 0xc67454, brass = 0xffc269;
-    unsigned color = cloth[a[OUTFIT]], light = trim[a[OUTFIT]], locks = hair[a[HAIR]];
-    int narrow = a[BODY];
+    if (y >= actionY && y < actionY + 25 && x >= actionX && x < actionX + 339) {
+        if (fmodf(x - actionX, 113) >= 107) return;
+        selected_ = PARTS;
+        column_ = int((x - actionX) / 113);
+    } else {
+        if (x < gridX || y < gridY || y >= gridY + PARTS * stepY) return;
+        int row = int((y - gridY) / stepY);
+        int width = order[row] == BODY ? 75 : stepX;
+        int col = int((x - gridX) / width);
+        if (col >= choices[order[row]] || fmodf(x - gridX, width) >= width - 3 ||
+            fmodf(y - gridY, stepY) >= 22)
+            return;
+        selected_ = row;
+        column_ = col;
+    }
+    if (click) applyChoice();
+}
 
-    // Boots, cape, shoulders, belt and breastplate.
-    block(draw_, x, y, p, 5, 16, 14, 10, ink);
-    block(draw_, x, y, p, 6, 18, 12, 7, 0x822c44);
-    for (int side = 0; side < 2; side++) {
-        int foot = 6 + side * 7;
-        block(draw_, x, y, p, foot, 22, 5, 6, ink);
-        block(draw_, x, y, p, foot + 1, 24, 3, 3, 0x70404a);
-        block(draw_, x, y, p, foot + 1, 24, 3, 1, brass);
-        int arm = 2 + narrow + side * (15 - 2 * narrow);
-        block(draw_, x, y, p, arm, 15, 5, 8, ink);
-        block(draw_, x, y, p, arm + 1, 16, 3, 4, color);
-        block(draw_, x, y, p, arm + 1, 16, 3, 1, light);
-        block(draw_, x, y, p, arm + 1, 21, 3, 1, shade);
+void Game::editorKey(SDL_Keycode key)
+{
+    if (key == SDLK_ESCAPE) {
+        change(HOME);
+        return;
     }
-    block(draw_, x, y, p, 7 + narrow, 15, 10 - 2 * narrow, 9, color);
-    block(draw_, x, y, p, 8, 16, 8, 2, light);
-    block(draw_, x, y, p, 7, 21, 10, 2, ink);
-    block(draw_, x, y, p, 11, 21, 2, 2, brass);
-    block(draw_, x, y, p, 11, 17, 2, 2, light);
-    if (a[OUTFIT] == 1)
-        for (int i = 0; i < 5; i++)
-            block(draw_, x, y, p, 8 + i, 20 - i, 2, 1, 0x743e39);
-    if (a[OUTFIT] == 3) block(draw_, x, y, p, 7, 23, 10, 2, 0x522f85);
+    if (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE) {
+        applyChoice();
+        return;
+    }
+    if (key == SDLK_UP || key == SDLK_DOWN || key == SDLK_TAB) {
+        selected_ = (selected_ + (key == SDLK_UP ? PARTS : 1)) % (PARTS + 1);
+        column_ = selected_ == PARTS ? 0 : draft_.option[order[selected_]];
+    }
+    int count = selected_ == PARTS ? 3 : choices[order[selected_]];
+    if (key == SDLK_LEFT) column_ = (column_ + count - 1) % count;
+    if (key == SDLK_RIGHT) column_ = (column_ + 1) % count;
+}
 
-    // Head, hair and face.
-    block(draw_, x, y, p, 4, 5, 16, 9, ink);
-    block(draw_, x, y, p, 6, 3, 12, 13, ink);
-    block(draw_, x, y, p, 5, 6, 14, 7, shade);
-    block(draw_, x, y, p, 7, 4, 10, 11, skin);
-    if (a[HAIR] != 3) {
-        block(draw_, x, y, p, 5, 5, 14, 3, locks);
-        block(draw_, x, y, p, 7, 3, 10, 3, locks);
-        block(draw_, x, y, p, 8, 4, 6, 1, 0xffe0ac);
-        block(draw_, x, y, p, 5, 7, 2, 3, locks);
-        block(draw_, x, y, p, 17, 7, 2, 3, locks);
+void Game::drawEditor()
+{
+    Renderer &r = draw_;
+    const unsigned gold = 0xffca79, pale = 0xffefd7, muted = 0xb6b0cc;
+    r.text(0, -159, "Edit character", 17, pale);
+    r.rect(0, -143, 564, 1, 0x504262);
+    r.rect(212, -129, 1, 258, 0x392e50);
+    r.image(GLOW, 99, -4, 270, 0x6948b8, 170);
+    for (int i = 0; i < 23; i++) {
+        float x = 9 + (i * 59) % 180, y = 91 - fmodf(i * 73 + clock_ * 11, 196);
+        r.image(SPARK, x, y, i % 4 ? 3 : 6, gold, int(72 + 62 * sinf(i + clock_ * 2)));
     }
-    if (a[HAIR] == 1) {
-        block(draw_, x, y, p, 4, 4, 5, 3, locks);
-        block(draw_, x, y, p, 8, 2, 4, 3, locks);
-        block(draw_, x, y, p, 8, 7, 3, 2, locks);
-        block(draw_, x, y, p, 15, 3, 3, 3, locks);
+    r.rect(26, 87, 143, 6, 0x463457);
+    r.rect(36, 85, 124, 3, 0x967586);
+    r.rect(18, 93, 159, 4, 0x271e3e);
+    r.rect(64, 85, 81, 3, 0x21182e);
+    drawCharacter(107, 0, 5.4f, draft_);
+    if (selected_ < PARTS) {
+        int part = order[selected_];
+        r.center(99, 118, labels[part], 9.5f, muted);
+        r.center(99, 134, names[part][column_], 12, gold);
     }
-    if (a[HAIR] == 2) {
-        block(draw_, x, y, p, 4, 7, 3, 11, locks);
-        block(draw_, x, y, p, 17, 7, 3, 11, locks);
-    }
-    for (int eye = 8; eye <= 14; eye += 6) {
-        block(draw_, x, y, p, eye, 9, 2, 3, ink);
-        block(draw_, x, y, p, eye, 10, 2, 1, eyes[a[EYES]]);
-        if (narrow) block(draw_, x, y, p, eye - 1, 9, 4, 1, ink);
-    }
-    block(draw_, x, y, p, 11, 13, 2, 1, shade);
-    if (a[BEARD]) {
-        block(draw_, x, y, p, 7, 12, 2, 3, locks);
-        block(draw_, x, y, p, 15, 12, 2, 3, locks);
-        block(draw_, x, y, p, 8, 14, 8, 2, locks);
-        if (a[BEARD] == 2) block(draw_, x, y, p, 9, 15, 6, 3, locks);
-    }
-    if (a[HAT] == 1) {
-        block(draw_, x, y, p, 5, 4, 14, 2, brass);
-        for (int i = 5; i <= 17; i += 6)
-            block(draw_, x, y, p, i, 1, 2, 4, brass);
-        block(draw_, x, y, p, 11, 4, 2, 2, 0xe13054);
-    }
-    if (a[HAT] == 2) {
-        for (int i = 0; i < 5; i++)
-            block(draw_, x, y, p, 11 - i, i, 4 + 2 * i, 1, 0x9051bf);
-        block(draw_, x, y, p, 3, 5, 18, 2, 0x59377b);
-        block(draw_, x, y, p, 7, 4, 10, 1, brass);
-    }
-    if (a[HAT] == 3) {
-        block(draw_, x, y, p, 5, 4, 14, 3, 0x676181);
-        block(draw_, x, y, p, 11, 3, 2, 5, 0xcad0ef);
-        for (int i = 0; i < 4; i++) {
-            block(draw_, x, y, p, 2 + i, 1 + i, 2, 2, 0xffefca);
-            block(draw_, x, y, p, 20 - i, 1 + i, 2, 2, 0xffefca);
-        }
-    }
-    if (a[GLASSES]) {
-        block(draw_, x, y, p, 11, 10, 2, 1, ink);
-        for (int i = 6; i <= 13; i += 7) {
-            if (a[GLASSES] == 2) {
-                block(draw_, x, y, p, i, 9, 5, 3, ink);
-                block(draw_, x, y, p, i + 1, 9, 2, 1, 0x8cbada);
+    r.text(0, 160, "Esc  Cancel", 9.5f, muted);
+    r.text(0, 177, error_, 10, 0xff7287);
+
+    for (int row = 0; row < PARTS; row++) {
+        int part = order[row], y = gridY + row * stepY;
+        r.text(231, y + 11, labels[part], 10.5f, row == selected_ ? gold : muted);
+        int pitch = part == BODY ? 75 : stepX;
+        for (int n = 0; n < choices[part]; n++) {
+            int x = gridX + n * pitch, w = pitch - 3;
+            bool active = n == draft_.option[part];
+            bool focus = selected_ == row && column_ == n;
+            r.rect(x, y, w, 22, active ? gold : focus ? pale : 0x433856);
+            r.rect(x + 1, y + 1, w - 2, 20, active ? 0x553534 : focus ? 0x362949 : 0x1d192e);
+            unsigned dye = swatch(part, n);
+            if (dye) {
+                r.rect(x + 4, y + 4, 14, 14, dye);
+                r.rect(x + 4, y + 4, 14, 2, 0xffffff, 46);
+                r.rect(x + 4, y + 16, 14, 2, 0x140e24, 58);
+            } else if (part == BODY) {
+                r.center(x + w / 2, y + 11, names[part][n], 10, active ? gold : pale);
+            } else if (n == 0 && (part == BEARD || part == HAT || part == GLASSES)) {
+                r.line(x + 6, y + 16, x + 16, y + 6, 1.6f, muted);
             } else {
-                block(draw_, x, y, p, i, 9, 1, 3, 0x70432d);
-                block(draw_, x, y, p, i + 4, 9, 1, 3, 0x70432d);
-                block(draw_, x, y, p, i + 1, 8, 3, 1, 0x70432d);
-                block(draw_, x, y, p, i + 1, 12, 3, 1, 0x70432d);
+                Look icon = draft_;
+                icon.option[HAT] = icon.option[BEARD] = icon.option[GLASSES] = 0;
+                if (part != HAIR) icon.option[HAIR] = 0;
+                icon.option[part] = n;
+                if (part == OUTFIT)
+                    drawLook(x + 11, y + 7, 1, icon, part);
+                else if (part == HAIR && n >= 4)
+                    drawLook(x + 13, y + 18, .84f, icon, part);
+                else
+                    drawLook(x + 12, y + 19, 1, icon, part);
             }
+            if (active) r.image(WHITE, x + w - 2, y + 20, 4, gold, 255, .7854f);
         }
     }
-}
-
-void Game::drawPortrait()
-{
-    float x = 350, y = 0;
-    draw_.image(GLOW, x, y, 380, 0x6734a2, 175);
-    draw_.image(GLOW, x, y + 96, 220, 0x5ae1ff, 80);
-    for (int i = 0; i < 48; i++) {
-        float a = i * 6.283185f / 48 + motion_ * .12f;
-        draw_.image(WHITE, x + cosf(a) * 112, y + sinf(a) * 112, i % 6 ? 2 : 6, 0xe1ac71, 140, a);
+    const char *actions[] = {"Save changes", "Reset", "Back"};
+    for (int n = 0; n < 3; n++) {
+        bool focus = selected_ == PARTS && column_ == n;
+        int x = actionX + 113 * n;
+        r.rect(x, actionY, 107, 25, focus ? pale : n == 0 ? gold : 0x534168);
+        r.rect(x + 1, actionY + 1, 105, 23, focus ? 0x68422d : n == 0 ? 0x402637 : 0x1b172e);
+        r.center(x + 53, actionY + 12, actions[n], 10.5f, n == 0 ? gold : pale);
     }
-    draw_.rect(x - 74, y + 83, 148, 6, 0x756186);
-    draw_.rect(x - 88, y + 89, 176, 8, 0x352e54);
-    draw_.rect(x - 98, y + 97, 196, 4, 0x1e1839);
-    drawCharacter(x, y - 2 + roundf(sinf(motion_ * 3) * 2), 6, draft_);
-    draw_.center(x, y + 135, "Cosmetic only", 11, 0xdac6f0);
 }

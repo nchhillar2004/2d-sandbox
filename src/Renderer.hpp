@@ -18,6 +18,20 @@ enum Sprite {
     SWORD,
     SPARK,
     FLOOR,
+    OAK,
+    FIR,
+    CRAG,
+    BRICK,
+    COFFER,
+    LOOTED,
+    PENNANT,
+    SENTRY,
+    ARCH,
+    BOTTLE,
+    BOW,
+    LOGS,
+    ALLY,
+    AXE,
     FONT = 256
 };
 

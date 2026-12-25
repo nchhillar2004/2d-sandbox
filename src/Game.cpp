@@ -30,6 +30,7 @@ bool Game::init()
 
     folder_ = SDL_GetPrefPath("Solo", "Riftwatch");
     if (folder_) loadFiles();
+    initAudio();
     if (!SDL_GL_SetSwapInterval(vsync_ ? 1 : 0)) {
         int interval = 0;
         SDL_GL_GetSwapInterval(&interval);
@@ -40,6 +41,7 @@ bool Game::init()
 
 Game::~Game()
 {
+    closeAudio();
     SDL_free(folder_);
     if (ready_) draw_.close();
     if (glContext_) SDL_GL_DestroyContext(glContext_);
@@ -73,11 +75,18 @@ void Game::run()
         float dt = SDL_min((now - last) * .001f, .05f);
         last = now;
         clock_ += dt;
-        if (!reducedMotion_) motion_ += dt;
-        shot_ = SDL_max(0.f, shot_ - dt);
-
-        drawBattle();
-        drawMenu();
+        const bool *keys = SDL_GetKeyboardState(nullptr);
+        float dx = keys[SDL_SCANCODE_D] - keys[SDL_SCANCODE_A];
+        float dy = keys[SDL_SCANCODE_S] - keys[SDL_SCANCODE_W];
+        if (screen_ == WORLD) {
+            updateWorld(dt, dx, dy);
+            drawWorld();
+        } else {
+            movePlayer(dx, dy, dt);
+            shot_ = SDL_max(0.f, shot_ - dt);
+            drawBattle();
+            drawMenu();
+        }
         if (showFPS_) {
             char label[32];
             SDL_snprintf(label, sizeof(label), "%d FPS", fps_);
@@ -105,13 +114,27 @@ void Game::processEvents()
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_QUIT) {
+            if (screen_ == WORLD && !writeRun()) {
+                paused_ = true;
+                return;
+            }
             running_ = false;
             return;
         }
         if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+            if (screen_ == WORLD) {
+                if (!writeRun()) {
+                    paused_ = true;
+                    continue;
+                }
+            }
             if (screen_ != LEAVE) change(LEAVE);
         }
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) resize();
+        if (screen_ == WORLD) {
+            worldEvent(e);
+            continue;
+        }
         if (e.type == SDL_EVENT_TEXT_INPUT) edit(e.text.text);
 
         if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
@@ -122,7 +145,30 @@ void Game::processEvents()
             if (w <= 0 || h <= 0) continue;
             mouseX_ = (click ? e.button.x : e.motion.x) * draw_.width / w;
             mouseY_ = (click ? e.button.y : e.motion.y) * draw_.height / h;
+            if (screen_ == EDITOR) {
+                editorPointer((mouseX_ - menuX()) / uiScale(),
+                              (mouseY_ - draw_.height / 2) / uiScale(), click);
+                continue;
+            }
+            if (pendingDelete_ >= 0) {
+                float x = (mouseX_ - draw_.width / 2) / uiScale();
+                float y = (mouseY_ - draw_.height / 2) / uiScale();
+                if (click && y >= 8 && y < 35 && fabsf(x) > 4 && fabsf(x) < 103)
+                    finishDelete(x > 0);
+                continue;
+            }
             int row = hit(mouseX_, mouseY_);
+            if (screen_ == LOAD_WORLD) {
+                float local = (mouseX_ - menuX()) / uiScale();
+                if (local >= 203 && local < 245) {
+                    int slot = hit(menuX() + 10 * uiScale(), mouseY_);
+                    if (slot >= 0 && slot < 3 && worlds_[slot].name[0]) {
+                        if (slot != selected_) select(slot);
+                        if (click) requestDelete(slot);
+                    }
+                    continue;
+                }
+            }
             if (screen_ == HOME && mouseX_ > menuX() + 212 * uiScale())
                 SDL_HideCursor();
             else
@@ -136,13 +182,34 @@ void Game::processEvents()
                         activate();
                 }
             } else if (screen_ == HOME && mouseX_ > menuX() + 212 * uiScale()) {
-                aim_ = atan2f(mouseY_ - draw_.height * .56f, mouseX_ - draw_.width * .66f);
+                aim_ = atan2f(mouseY_ - playerY(), mouseX_ - playerX());
                 if (click) fire();
             }
         }
 
         if (e.type != SDL_EVENT_KEY_DOWN) continue;
         SDL_Keycode key = e.key.key;
+        if (pendingDelete_ >= 0) {
+            if (e.key.repeat) continue;
+            if (key == SDLK_ESCAPE)
+                finishDelete(false);
+            else if (key == SDLK_LEFT || key == SDLK_RIGHT || key == SDLK_TAB) {
+                confirmDelete_ = !confirmDelete_;
+                play(CLICK);
+            } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER)
+                finishDelete(confirmDelete_);
+            continue;
+        }
+        if (screen_ == LOAD_WORLD && key == SDLK_DELETE && !e.key.repeat) {
+            requestDelete(selected_);
+            continue;
+        }
+        if (screen_ == EDITOR) {
+            if (!e.key.repeat || key == SDLK_LEFT || key == SDLK_RIGHT || key == SDLK_UP ||
+                key == SDLK_DOWN)
+                editorKey(key);
+            continue;
+        }
         if (key == SDLK_BACKSPACE && screen_ == CREATE_WORLD && selected_ < 2) {
             char *s = selected_ == 0 ? current_.name : seedText_;
             int n = int(SDL_strlen(s));
@@ -150,7 +217,10 @@ void Game::processEvents()
             error_ = "";
         }
         if (e.key.repeat) continue;
-        if (key == SDLK_ESCAPE) change(screen_ == HOME ? LEAVE : HOME);
+        if (key == SDLK_ESCAPE) {
+            play(BACK);
+            change(screen_ == HOME ? LEAVE : HOME);
+        }
         if (adjustable(selected_) && (key == SDLK_LEFT || key == SDLK_RIGHT))
             choose(key == SDLK_LEFT ? -1 : 1);
         if (key == SDLK_UP || (screen_ == LEAVE && key == SDLK_LEFT))
